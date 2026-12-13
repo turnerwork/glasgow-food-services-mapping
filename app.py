@@ -1246,6 +1246,7 @@ def main() -> None:
     gcfn_members = int(
         filtered["categories_set"].map(lambda labels: "GCFN Member" in labels).sum()
     )
+    project_count = int(filtered["project_name"].replace("", pd.NA).nunique(dropna=True))
 
     with st.sidebar:
         render_sidebar(directory, ward_options, district_options, la_options)
@@ -1257,7 +1258,7 @@ def main() -> None:
         )
         _scorecard(
             "Total projects",
-            int(filtered["project_name"].replace("", pd.NA).nunique(dropna=True)),
+            project_count,
             "Projects matching the current filters",
         )
         _scorecard("GCFN members", gcfn_members, "Projects tagged GCFN Member")
@@ -1335,11 +1336,10 @@ def main() -> None:
         st.subheader("Projects")
     with restore:
         st.button("Restore project list", on_click=_restore_project_list, use_container_width=True)
-    match_count = len(filtered)
     st.caption(
-        f"{match_count:,} projects match the current filters. "
+        f"{project_count:,} projects match the current filters. "
         "Click on the address of any project to see its location on the map.<br>"
-        f"Use the 'Restore project list' button to return to the list of {match_count:,} projects.",
+        f"Use the 'Restore project list' button to return to the list of {project_count:,} projects.",
         unsafe_allow_html=True,
     )
     with st.container(height=520, border=False):
