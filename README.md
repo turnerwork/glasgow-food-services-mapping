@@ -59,7 +59,7 @@ Every category is requested from both endpoints:
 
 Results are paged (`page_size=1000`) until the reported count is reached. Services are deduplicated by ALISS id when one is present, otherwise by name plus primary address. Categories from every query that returned a service are combined. The `categories` column lists assigned categories. `matched_map_filters` lists the radio buttons that included that service. Unselected parent labels in the ALISS category tree are left out.
 
-The search is centred on the map's own default: postcode `G11AB`, latitude `55.86521`, longitude `-4.26990`. The default radius is **15 km** (15,000 metres), a little wider than the map's 10 km, so the east of the city is included. Pass `--radius 10000` to match the page exactly.
+The search is centred on the map's own default: postcode `G11AB`, latitude `55.86521`, longitude `-4.26990`. The default radius is **12.5 km** (12,500 metres). That reaches the far edges of Baillieston and North East, which are about 12.4 km from the centre. The original map page uses 10 km, which stops short of those two wards. Pass `--radius 10000` to match the page exactly. Venues outside Glasgow City are left out, including ones inside the 12.5 km circle. Glasgow venues stay. So does a service whose recorded base is more than 20 km away, including every address it lists, and a GCFN member based outside the city. CAP Debt Help, Community Spaces, Gambling Support Service and Social Bite Cafes already have a Glasgow venue, so their venues elsewhere in the country are left out.
 
 ## Data sources and licence
 
@@ -101,7 +101,7 @@ python scraper.py --output-dir .
 python scraper.py --delay 1
 ```
 
-- `--radius` — search radius in metres (default `15000`).
+- `--radius` — search radius in metres (default `12500`).
 - `--output-dir` — where to write the two files (default `output`).
 - `--delay` — seconds to pause before each HTTP request (default `0.75`).
 
@@ -113,11 +113,11 @@ A full run is a few dozen requests and usually takes around a minute. Progress i
 
 `glasgow_food_directory.xlsx` has three sheets:
 
-- **Directory** — one row per unique service.
+- **Directory** — one row per venue. A service with several addresses has one row for each address.
 - **Attribution** — licence, ALISS attribution lines returned with the data, and the search parameters used.
 - **Queries** — one row per endpoint and category, with the count returned and any error.
 
-Useful columns include name, organisation, description, categories, the map filters that matched, street address, locality, postcode, latitude, longitude, phone, email, website, ALISS URL, social links, charity number, community groups, and whether the row is a GCFN member. Extra venues for the same service are in `additional_locations`.
+Useful columns include name, organisation, description, categories, the map filters that matched, street address, locality, postcode, latitude, longitude, phone, email, website, ALISS URL, social links, charity number, community groups, and whether the row is a GCFN member. Each venue of a multi-location service is its own row, with the same name and its own address and coordinates.
 
 ## Polite use
 

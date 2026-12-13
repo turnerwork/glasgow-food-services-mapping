@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import html
 import logging
+import math
 import re
 import sys
 import time
@@ -35,16 +36,29 @@ from pathlib import Path
 import pandas as pd
 import requests
 
-# Search defaults copied from the map page (defaultPostCode / defaultLatLng /
-# defaultSearchRadius). The radius is wider than the page's 10 km so the east
-# of Glasgow is included; override it with --radius.
+# Search defaults copied from the map page (defaultPostCode / defaultLatLng).
+# The page uses 10 km, which stops short of Baillieston and North East.
+# 12.5 km covers those ward edges (about 12.4 km from G1 1AB).
 MAP_PAGE = "https://glasgowfood.net/community-food-hub/find-local-food-services"
 ALISS_URL = "https://api.aliss.org/v4/services/"
 MEMBERS_URL = "https://glasgowfood.net/memberslist"
 POSTCODE = "G11AB"
 LATITUDE = 55.86521
 LONGITUDE = -4.26990
-DEFAULT_RADIUS_METRES = 15000
+DEFAULT_RADIUS_METRES = 12500
+# A service whose first venue is further away than this was not found because
+# that venue sits in a neighbouring town. ALISS has recorded a distant base,
+# or the organisation is a GCFN member based outside the city. Every venue of
+# that service stays in the directory.
+DISTANT_BASE_KM = 20
+# These networks list a centre in Glasgow and the same service across the
+# country. Only the Glasgow centre belongs on this map.
+GLASGOW_ONLY_NETWORKS = frozenset({
+    "CAP Debt Help",
+    "Community Spaces",
+    "Gambling Support Service",
+    "Social Bite Cafes",
+})
 PAGE_SIZE = 1000
 MAX_PAGES = 50
 DEFAULT_DELAY_SECONDS = 0.75
@@ -68,8 +82,22 @@ LOCATION_OVERRIDES = {
         "latitude": 55.843233,
         "longitude": -4.263364,
     },
+    # "13 Jura Drive" with no town was geocoded to Milton Keynes. This Jura Drive
+    # is Old Kilpatrick. Coordinates are the G60 5EH postcode centroid.
+    "Old Kilpatrick Food Parcels": {
+        "postal_code": "G60 5EH",
+        "locality": "Old Kilpatrick",
+        "latitude": 55.917097,
+        "longitude": -4.443570,
+    },
 }
 _COORD_SUFFIX = re.compile(r"\s*\([+-]?\d+(?:\.\d+)?,\s*[+-]?\d+(?:\.\d+)?\)\s*$")
+_LOCATION_COORD = re.compile(r"\s*\(([+-]?\d+(?:\.\d+)?),\s*([+-]?\d+(?:\.\d+)?)\)\s*$")
+_POSTCODE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b", re.IGNORECASE)
+_SERVICE_ID = re.compile(
+    r"^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.IGNORECASE,
+)
 USER_AGENT = (
     "glasgow-food-directory-scraper/1.0 "
     "(public directory export of the Glasgow Community Food Network map)"
@@ -776,15 +804,206 @@ def collect_directory(
     return directory, attribution_meta, query_log
 
 
-def directory_frame(directory: Directory) -> pd.DataFrame:
+def directory_frame(directory: Directory, radius_metres: int = DEFAULT_RADIUS_METRES) -> pd.DataFrame:
     rows = [record.to_row() for record in directory.records]
     frame = pd.DataFrame(rows, columns=COLUMNS)
     if frame.empty:
         return frame
     frame = apply_location_overrides(frame)
+    frame = expand_locations(frame)
     frame = assign_admin_geography(frame)
+    frame = within_search_radius(frame, radius_metres)
     frame = frame.sort_values(by="name", key=lambda series: series.str.casefold(), kind="mergesort")
     return frame.reset_index(drop=True)
+
+
+def within_search_radius(frame: pd.DataFrame, radius_metres: int = DEFAULT_RADIUS_METRES) -> pd.DataFrame:
+    """Keep Glasgow venues, and the two kinds of service that belong outside the city.
+
+    A neighbouring venue inside the search radius is dropped when it is outside
+    Glasgow City. Rows with no coordinates stay. A service whose recorded base
+    is more than 20 km away is kept in full, as is a GCFN member based outside
+    the city.
+    """
+    limit_km = radius_metres / 1000
+    distances = [
+        _distance_from_centre_km(latitude, longitude)
+        for latitude, longitude in zip(frame["latitude"], frame["longitude"], strict=True)
+    ]
+    distant_bases = {
+        _service_base_id(service_id)
+        for service_id, distance in zip(frame["id"], distances, strict=True)
+        if _is_recorded_base(service_id) and distance is not None and distance > DISTANT_BASE_KM
+    }
+    keep = []
+    for service_id, distance, authority, member in zip(
+        frame["id"], distances, frame["local_authority"], frame["gcfn_member"], strict=True
+    ):
+        text = "" if service_id is None or (isinstance(service_id, float) and pd.isna(service_id)) else str(service_id).strip()
+        unkeyed_distant = text == "" and distance is not None and distance > DISTANT_BASE_KM
+        distant_service = _service_base_id(service_id) in distant_bases or unkeyed_distant
+        in_glasgow = _is_glasgow_authority(authority)
+        member_outside = _is_gcfn_member(member) and not in_glasgow and distance is not None and distance <= limit_km
+        keep.append(distance is None or in_glasgow or distant_service or member_outside)
+    kept = frame.loc[keep].copy()
+    return _drop_national_network_venues(kept)
+
+
+def _drop_national_network_venues(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keep only the Glasgow centre of a network that already has one."""
+    names = frame["name"].map(lambda value: "" if value is None or (isinstance(value, float) and pd.isna(value)) else str(value).strip())
+    in_glasgow = frame["local_authority"].map(_is_glasgow_authority)
+    drop = pd.Series(False, index=frame.index)
+    for network in GLASGOW_ONLY_NETWORKS:
+        rows = names.eq(network)
+        if rows.any() and in_glasgow[rows].any():
+            drop = drop | (rows & ~in_glasgow)
+    return frame.loc[~drop].copy()
+
+
+def _is_glasgow_authority(value: object) -> bool:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return False
+    return str(value).strip() == "Glasgow City"
+
+
+def _is_gcfn_member(value: object) -> bool:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return False
+    return str(value).strip().lower() == "yes"
+
+
+def _is_recorded_base(value: object) -> bool:
+    """True for the original venue row, which keeps the service id with no location suffix."""
+    text = "" if value is None or (isinstance(value, float) and pd.isna(value)) else str(value).strip()
+    return bool(text) and text == _service_base_id(value)
+
+
+def _distance_from_centre_km(latitude: object, longitude: object) -> float | None:
+    lat = as_float(latitude)
+    lon = as_float(longitude)
+    if lat is None or lon is None or math.isnan(lat) or math.isnan(lon):
+        return None
+    earth_km = 6371.0088
+    phi1 = math.radians(LATITUDE)
+    phi2 = math.radians(lat)
+    dphi = math.radians(lat - LATITUDE)
+    dlmb = math.radians(lon - LONGITUDE)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlmb / 2) ** 2
+    return 2 * earth_km * math.asin(math.sqrt(a))
+
+
+def expand_locations(frame: pd.DataFrame) -> pd.DataFrame:
+    """Give every venue its own row. The source record keeps the first venue on the row and the rest in additional_locations."""
+    expanded = frame.copy()
+    used_ids = set(expanded["id"].dropna().astype(str))
+    seen: dict[str, set[tuple]] = {}
+    for _, row in expanded.iterrows():
+        base = _service_base_id(row["id"])
+        seen.setdefault(base, set()).add(_place_key(row["latitude"], row["longitude"], row["formatted_address"]))
+
+    added: list[pd.Series] = []
+    for _, row in expanded.iterrows():
+        text = row["additional_locations"] if isinstance(row["additional_locations"], str) else ""
+        if not text.strip():
+            continue
+        base = _service_base_id(row["id"])
+        if str(row["id"]).strip() != base:
+            continue
+        for part in text.split(";"):
+            fragment = part.strip()
+            if not fragment:
+                continue
+            address, postcode, latitude, longitude = _parse_location_fragment(fragment)
+            key = _place_key(latitude, longitude, fragment)
+            if key in seen.setdefault(base, set()):
+                continue
+            seen[base].add(key)
+            copy = row.copy()
+            copy["id"] = _next_location_id(base, used_ids)
+            copy["venue_name"] = ""
+            copy["street_address"] = address
+            copy["locality"] = ""
+            copy["postal_code"] = postcode
+            copy["latitude"] = latitude
+            copy["longitude"] = longitude
+            copy["country"] = "GB" if latitude is not None else copy["country"]
+            copy["ward"] = ""
+            copy["local_authority"] = ""
+            copy["formatted_address"] = fragment
+            copy["additional_locations"] = ""
+            copy["location_count"] = 1
+            added.append(copy)
+    if added:
+        expanded = pd.concat([expanded, pd.DataFrame(added)], ignore_index=True)
+    bases = expanded["id"].map(_service_base_id)
+    counts = bases.value_counts()
+    for idx, row in expanded.loc[bases.map(counts).gt(1)].iterrows():
+        if str(row["id"]).strip() != _service_base_id(row["id"]):
+            continue
+        formatted = row["formatted_address"] if isinstance(row["formatted_address"], str) else ""
+        primary_address, primary_postcode, _, _ = _parse_location_fragment(formatted)
+        if primary_address:
+            expanded.at[idx, "street_address"] = primary_address
+            expanded.at[idx, "locality"] = ""
+            if primary_postcode:
+                expanded.at[idx, "postal_code"] = primary_postcode
+    expanded["street_address"] = expanded["street_address"].map(
+        lambda value: _tidy_address(value) if isinstance(value, str) else value
+    )
+    expanded["additional_locations"] = ""
+    expanded["location_count"] = 1
+    return expanded
+
+
+def _service_base_id(value: object) -> str:
+    text = "" if value is None or (isinstance(value, float) and pd.isna(value)) else str(value).strip()
+    match = _SERVICE_ID.match(text)
+    return match.group(1) if match else text
+
+
+def _place_key(latitude: object, longitude: object, address: object) -> tuple:
+    lat = as_float(latitude)
+    lon = as_float(longitude)
+    if lat is not None and lon is not None:
+        return ("xy", round(lat, 5), round(lon, 5))
+    text = "" if address is None or (isinstance(address, float) and pd.isna(address)) else str(address)
+    return ("addr", re.sub(r"\s+", " ", text).casefold())
+
+
+def _parse_location_fragment(fragment: str) -> tuple[str, str, float | None, float | None]:
+    match = _LOCATION_COORD.search(fragment)
+    latitude = longitude = None
+    address = fragment
+    if match:
+        latitude = float(match.group(1))
+        longitude = float(match.group(2))
+        address = fragment[: match.start()].strip(" ,")
+    postcode = ""
+    found = list(_POSTCODE.finditer(address))
+    if found:
+        last = found[-1]
+        compact = re.sub(r"\s+", "", last.group(1).upper())
+        postcode = f"{compact[:-3]} {compact[-3:]}"
+        if address[last.end():].strip(" ,") == "":
+            address = address[: last.start()].strip(" ,")
+    return _tidy_address(address), postcode, latitude, longitude
+
+
+def _tidy_address(value: str) -> str:
+    text = re.sub(r",\s*,+", ", ", value)
+    text = re.sub(r"\s{2,}", " ", text)
+    return text.strip(" ,")
+
+
+def _next_location_id(base: str, used: set[str]) -> str:
+    number = 2
+    while True:
+        candidate = f"{base}-{number}"
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+        number += 1
 
 
 def apply_location_overrides(frame: pd.DataFrame) -> pd.DataFrame:
@@ -798,6 +1017,8 @@ def apply_location_overrides(frame: pd.DataFrame) -> pd.DataFrame:
         corrected.loc[mask, "longitude"] = fix["longitude"]
         corrected.loc[mask, "postal_code"] = fix["postal_code"]
         corrected.loc[mask, "country"] = "GB"
+        if fix.get("locality"):
+            corrected.loc[mask, "locality"] = fix["locality"]
         corrected.loc[mask, "formatted_address"] = corrected.loc[mask, "formatted_address"].map(
             lambda value, postcode=fix["postal_code"], latitude=fix["latitude"], longitude=fix["longitude"]: (
                 _address_with_postcode(value, postcode, latitude, longitude)
@@ -973,7 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     directory, meta, query_log = collect_directory(args.radius, args.delay)
     generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-    frame = directory_frame(directory)
+    frame = directory_frame(directory, args.radius)
     queries = pd.DataFrame(query_log)
     attribution = attribution_frame(meta, generated_at, args.radius)
     csv_path, xlsx_path = write_outputs(frame, queries, attribution, args.output_dir)

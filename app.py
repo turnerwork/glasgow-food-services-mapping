@@ -149,6 +149,22 @@ SIMD_RANK_MAX = 6976
 ALL_PROJECTS = "All projects"
 OUTSIDE_WARD = "Ward outside of Glasgow"
 OUTSIDE_DISTRICT = "Postal district outside of Glasgow"
+NO_LOCATION = "No location provided"
+SIMD_OUTSIDE = "Location outside Glasgow"
+SIMD_DECILE_OPTIONS = [
+    "1 (most deprived)",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10 (least deprived)",
+    SIMD_OUTSIDE,
+    NO_LOCATION,
+]
 # A full Glasgow outward code such as G1, G12 or G41. Drops leftovers like "G".
 GLASGOW_DISTRICT_RE = re.compile(r"^G\d{1,2}$")
 
@@ -165,7 +181,7 @@ SIMD_DECILE = "IMD2020v2_Decile"
 
 st.set_page_config(
     page_title="Glasgow food services mapping tool",
-    page_icon=":material/restaurant:",
+    page_icon=":material/grocery:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -337,8 +353,19 @@ def _display_text(value: object, limit: int | None = None) -> str:
     return text
 
 
-@st.cache_data(show_spinner="Loading the food directory…")
 def load_directory() -> pd.DataFrame:
+    # The stamp is part of the cache key, so a corrected directory or SIMD file is picked up.
+    stamp = (
+        DIRECTORY_CSV.stat().st_mtime_ns,
+        DATAZONES_GEOJSON.stat().st_mtime_ns,
+        SIMD_CSV.stat().st_mtime_ns,
+    )
+    return _load_directory(stamp)
+
+
+@st.cache_data(show_spinner="Loading the food directory…")
+def _load_directory(source_stamp: tuple[int, int, int]) -> pd.DataFrame:
+    del source_stamp
     frame = pd.read_csv(DIRECTORY_CSV)
     frame["project_name"] = frame["name"].map(lambda value: _display_text(value))
     frame["project_id"] = frame["id"].map(lambda value: "" if pd.isna(value) else str(value).strip())
@@ -361,7 +388,52 @@ def load_directory() -> pd.DataFrame:
         for summary, description in zip(frame["summary"], frame["description"])
     ]
     frame["on_map"] = frame["latitude"].notna() & frame["longitude"].notna()
+    frame = _attach_simd_decile(frame)
     return frame
+
+
+def _attach_simd_decile(frame: pd.DataFrame) -> pd.DataFrame:
+    """Give each venue the SIMD 2020 decile of the Glasgow data zone it falls in."""
+    located = frame.copy()
+    located["simd_decile"] = pd.Series(pd.NA, index=located.index, dtype="Int64")
+    has_point = located["on_map"]
+    if not has_point.any():
+        return located
+
+    points = gpd.GeoDataFrame(
+        located.loc[has_point, ["latitude", "longitude"]],
+        geometry=gpd.points_from_xy(
+            located.loc[has_point, "longitude"],
+            located.loc[has_point, "latitude"],
+        ),
+        crs="EPSG:4326",
+    )
+    zones = gpd.read_file(DATAZONES_GEOJSON)
+    if zones.crs is None:
+        zones = zones.set_crs("EPSG:4326")
+    else:
+        zones = zones.to_crs("EPSG:4326")
+    simd = pd.read_csv(SIMD_CSV)
+    zones = zones.merge(
+        simd[["Data_Zone", SIMD_DECILE]],
+        left_on="dzcode",
+        right_on="Data_Zone",
+        how="left",
+    )
+    matched = _points_in_zones(points, zones, "within")
+    still_open = matched[SIMD_DECILE].isna()
+    if still_open.any():
+        on_edge = _points_in_zones(points.loc[still_open], zones, "intersects")
+        matched.loc[on_edge.index, SIMD_DECILE] = on_edge[SIMD_DECILE]
+    decile = pd.to_numeric(matched[SIMD_DECILE], errors="coerce")
+    located.loc[decile.index, "simd_decile"] = decile.astype("Int64")
+    return located
+
+
+def _points_in_zones(points: gpd.GeoDataFrame, zones: gpd.GeoDataFrame, predicate: str) -> pd.DataFrame:
+    joined = points.sjoin(zones[["geometry", SIMD_DECILE]], how="left", predicate=predicate)
+    joined = joined[~joined.index.duplicated(keep="first")]
+    return joined[[SIMD_DECILE]]
 
 
 def _address_line(street, locality, postcode, formatted) -> str:
@@ -427,6 +499,7 @@ def _init_filters() -> None:
         "name_query": None,
         "category_filter": [],
         "ward_filter": [],
+        "simd_filter": [],
         "district_filter": [],
         "la_filter": [],
         "show_projects": True,
@@ -443,6 +516,7 @@ def _clear_filters() -> None:
     st.session_state.name_query = None
     st.session_state.category_filter = []
     st.session_state.ward_filter = []
+    st.session_state.simd_filter = []
     st.session_state.district_filter = []
     st.session_state.la_filter = []
     if "focus" in st.query_params:
@@ -504,27 +578,79 @@ def apply_filters(
 
     chosen_wards = st.session_state.ward_filter
     if chosen_wards:
-        named = [ward for ward in chosen_wards if ward != OUTSIDE_WARD]
+        named = [ward for ward in chosen_wards if ward not in {OUTSIDE_WARD, NO_LOCATION}]
         mask = selected["ward"].isin(named) if named else pd.Series(False, index=selected.index)
         if OUTSIDE_WARD in chosen_wards:
-            mask = mask | ~selected["ward"].isin(glasgow_wards)
+            mask = mask | _outside_glasgow(selected, glasgow_wards)
+        if NO_LOCATION in chosen_wards:
+            mask = mask | _no_location(selected)
+        selected = selected[mask]
+
+    chosen_deciles = st.session_state.simd_filter
+    if chosen_deciles:
+        numbers = [
+            number
+            for label in chosen_deciles
+            if (number := _simd_choice_decile(label)) is not None
+        ]
+        decile = pd.to_numeric(selected["simd_decile"], errors="coerce")
+        mask = decile.isin(numbers) if numbers else pd.Series(False, index=selected.index)
+        if SIMD_OUTSIDE in chosen_deciles:
+            mask = mask | (selected["on_map"] & decile.isna())
+        if NO_LOCATION in chosen_deciles:
+            mask = mask | _no_location(selected)
         selected = selected[mask]
 
     chosen_districts = st.session_state.district_filter
     if chosen_districts:
-        named = [district for district in chosen_districts if district != OUTSIDE_DISTRICT]
+        named = [district for district in chosen_districts if district not in {OUTSIDE_DISTRICT, NO_LOCATION}]
         mask = (
             selected["postal_district"].isin(named)
             if named
             else pd.Series(False, index=selected.index)
         )
         if OUTSIDE_DISTRICT in chosen_districts:
-            mask = mask | ~selected["postal_district"].isin(glasgow_districts)
+            district = selected["postal_district"].map(_clean_label)
+            mask = mask | (district.ne("") & ~district.isin(glasgow_districts))
+        if NO_LOCATION in chosen_districts:
+            mask = mask | _no_location(selected)
         selected = selected[mask]
 
-    if st.session_state.la_filter:
-        selected = selected[selected["local_authority"].isin(st.session_state.la_filter)]
+    chosen_authorities = st.session_state.la_filter
+    if chosen_authorities:
+        named = [authority for authority in chosen_authorities if authority != NO_LOCATION]
+        mask = selected["local_authority"].isin(named) if named else pd.Series(False, index=selected.index)
+        if NO_LOCATION in chosen_authorities:
+            mask = mask | _no_location(selected)
+        selected = selected[mask]
     return selected
+
+
+def _simd_choice_decile(label: str) -> int | None:
+    match = re.match(r"^(\d+)", label)
+    if not match:
+        return None
+    number = int(match.group(1))
+    if 1 <= number <= 10:
+        return number
+    return None
+
+
+def _clean_label(value: object) -> str:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    return str(value).strip()
+
+
+def _no_location(frame: pd.DataFrame) -> pd.Series:
+    """True where the card would show 'Address not recorded'."""
+    return frame["address_line"].map(_clean_label).eq("")
+
+
+def _outside_glasgow(frame: pd.DataFrame, glasgow_wards: list[str]) -> pd.Series:
+    """A recorded address that falls in a ward outside Glasgow City."""
+    ward = frame["ward"].map(_clean_label)
+    return ward.ne("") & ~ward.isin(glasgow_wards)
 
 
 def glasgow_postal_districts(directory: pd.DataFrame) -> list[str]:
@@ -538,8 +664,8 @@ def glasgow_postal_districts(directory: pd.DataFrame) -> list[str]:
 def local_authority_options(directory: pd.DataFrame) -> list[str]:
     names = _options(directory["local_authority"])
     if "Glasgow City" in names:
-        return ["Glasgow City"] + [name for name in names if name != "Glasgow City"]
-    return names
+        names = ["Glasgow City"] + [name for name in names if name != "Glasgow City"]
+    return [*names, NO_LOCATION]
 
 
 def _options(series: pd.Series, sort_key=None) -> list[str]:
@@ -1022,6 +1148,12 @@ def render_sidebar(
     st.multiselect("Category", CATEGORY_CHOICES, key="category_filter", placeholder="All categories")
     st.multiselect("Ward", ward_options, key="ward_filter", placeholder="All wards")
     st.multiselect(
+        "SIMD 2020 decile of location",
+        SIMD_DECILE_OPTIONS,
+        key="simd_filter",
+        placeholder="All deciles",
+    )
+    st.multiselect(
         "Postal district",
         district_options,
         key="district_filter",
@@ -1099,18 +1231,18 @@ def main() -> None:
         key=str.casefold,
     )
     districts = glasgow_postal_districts(directory)
-    ward_options = [*glasgow_wards, OUTSIDE_WARD]
-    district_options = [*districts, OUTSIDE_DISTRICT]
+    ward_options = [*glasgow_wards, OUTSIDE_WARD, NO_LOCATION]
+    district_options = [*districts, OUTSIDE_DISTRICT, NO_LOCATION]
     la_options = local_authority_options(directory)
     project_names = set(directory["project_name"].dropna().astype(str))
     if st.session_state.name_query not in project_names and st.session_state.name_query is not None:
         st.session_state.name_query = None
     _normalize_category_filter()
     _keep_known_options("ward_filter", ward_options)
+    _keep_known_options("simd_filter", SIMD_DECILE_OPTIONS)
     _keep_known_options("district_filter", district_options)
     _keep_known_options("la_filter", la_options)
     filtered = apply_filters(directory, glasgow_wards, districts)
-    glasgow_based = int((filtered["local_authority"] == "Glasgow City").sum())
     gcfn_members = int(
         filtered["categories_set"].map(lambda labels: "GCFN Member" in labels).sum()
     )
@@ -1118,8 +1250,16 @@ def main() -> None:
     with st.sidebar:
         render_sidebar(directory, ward_options, district_options, la_options)
         st.header("Projects")
-        _scorecard("Total projects", len(filtered), "Matching the current filters")
-        _scorecard("Glasgow-based projects", glasgow_based, "Glasgow City venues in the current filter")
+        _scorecard(
+            "Total venues",
+            int((~_no_location(filtered)).sum()),
+            "With an address in the current filter",
+        )
+        _scorecard(
+            "Total projects",
+            int(filtered["project_name"].replace("", pd.NA).nunique(dropna=True)),
+            "Projects matching the current filters",
+        )
         _scorecard("GCFN members", gcfn_members, "Projects tagged GCFN Member")
 
     render_header()
@@ -1144,6 +1284,7 @@ def main() -> None:
             bool(st.session_state.name_query),
             st.session_state.category_filter,
             st.session_state.ward_filter,
+            st.session_state.simd_filter,
             st.session_state.district_filter,
             st.session_state.la_filter,
         ]
@@ -1169,6 +1310,7 @@ def main() -> None:
                 "q": st.session_state.name_query,
                 "c": st.session_state.category_filter,
                 "w": st.session_state.ward_filter,
+                "simd": st.session_state.simd_filter,
                 "d": st.session_state.district_filter,
                 "l": st.session_state.la_filter,
                 "m": st.session_state.show_projects,
