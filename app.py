@@ -185,6 +185,9 @@ st.markdown(
         margin-bottom: 0.15rem;
         white-space: nowrap;
       }}
+      [data-testid="stMain"] [data-testid="stImage"] {{
+        margin-top: 2rem;
+      }}
       div[data-testid="stSidebar"] {{
         background: {TEAL_MIST};
         border-right: 1px solid {LINE};
