@@ -192,6 +192,9 @@ st.markdown(
         background: {TEAL_MIST};
         border-right: 1px solid {LINE};
       }}
+      [data-testid="stSidebarUserContent"] {{
+        margin-top: -25px;
+      }}
       div[data-testid="stSidebar"] h2 {{
         color: {TEAL_DEEP};
         font-size: 1.05rem;
@@ -724,26 +727,15 @@ def build_map(
 
     located = projects[projects["on_map"]]
     focused = located[located["project_id"] == focus_id] if focus_id else located.iloc[0:0]
+    chosen_marker = None
     if show_projects:
-        for _, row in located.iterrows():
-            chosen = bool(focus_id) and row["project_id"] == focus_id
-            popup = folium.Popup(_marker_html(row, include_website=True), max_width=360)
-            folium.CircleMarker(
-                location=[float(row["latitude"]), float(row["longitude"])],
-                radius=10 if chosen else 6,
-                color=TEAL_DEEP,
-                weight=1.4,
-                fill=True,
-                fill_color=TEAL if chosen else WHITE,
-                fill_opacity=0.95,
-                tooltip=folium.Tooltip(
-                    _marker_html(row),
-                    sticky=False,
-                    interactive=True,
-                    className="project-tip",
-                ),
-                popup=popup,
-            ).add_to(glasgow_map)
+        others = located[located["project_id"] != focus_id] if focus_id else located
+        for _, row in others.iterrows():
+            _project_marker(row, chosen=False).add_to(glasgow_map)
+        if not focused.empty:
+            # Drawn last, and on a higher pane, so the selected dot sits above its neighbours.
+            chosen_marker = _project_marker(focused.iloc[0], chosen=True)
+            chosen_marker.add_to(glasgow_map)
 
     # A few directory points sit far outside the city. Framing the map on every
     # point hides Glasgow, so the default view is the city boundary. An active
@@ -754,7 +746,54 @@ def build_map(
     else:
         framed = located if show_projects else located.iloc[0:0]
         _frame_map(glasgow_map, framed, city_bounds, filters_active and show_projects)
+    if chosen_marker is not None:
+        glasgow_map.add_child(_RevealProject(chosen_marker))
     return glasgow_map
+
+
+def _project_marker(row: pd.Series, chosen: bool) -> folium.CircleMarker:
+    return folium.CircleMarker(
+        location=[float(row["latitude"]), float(row["longitude"])],
+        radius=10 if chosen else 6,
+        color=TEAL_DEEP,
+        weight=1.4,
+        fill=True,
+        fill_color=TEAL if chosen else WHITE,
+        fill_opacity=0.95,
+        pane="markerPane" if chosen else "overlayPane",
+        tooltip=folium.Tooltip(
+            _marker_html(row),
+            sticky=False,
+            interactive=True,
+            className="project-tip",
+        ),
+        popup=folium.Popup(_marker_html(row, include_website=True), max_width=360),
+    )
+
+
+class _RevealProject(MacroElement):
+    """Keep the selected marker in front and open its popup, as if it had been clicked."""
+
+    _template = Template(
+        """
+        {% macro script(this, kwargs) %}
+            (function () {
+                var map = {{ this._parent.get_name() }};
+                var marker = {{ this.marker.get_name() }};
+                function show() {
+                    marker.bringToFront();
+                    marker.openPopup();
+                }
+                map.whenReady(function () { setTimeout(show, 60); });
+            })();
+        {% endmacro %}
+        """
+    )
+
+    def __init__(self, marker: folium.CircleMarker) -> None:
+        super().__init__()
+        self._name = "RevealProject"
+        self.marker = marker
 
 
 class _FitCity(MacroElement):
