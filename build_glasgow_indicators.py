@@ -1,5 +1,5 @@
 """
-Build Glasgow-only SIMD 2020v2 and child-poverty tables.
+Build Glasgow-only SIMD 2020v2, child-poverty, and Priority Places for Food tables.
 
 SIMD deciles follow the published rank-to-decile rule for 6,976 data zones:
 decile 1 is the most deprived 10% (ranks 1 to 697). The decile is calculated
@@ -14,6 +14,7 @@ comparable with the rest of Scotland.
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 from pathlib import Path
@@ -42,8 +43,16 @@ POVERTY_SHEETS = (
     ("11_BHC_Relative_Ward", "BHC relative"),
 )
 
+# Priority Places for Food Index v2.1. Scottish rows use 2011 data zone codes
+# in the lsoa21cd column. Decile 1 is the most deprived 10% across Great Britain.
+PPFI_PATH = Path("data_sources/hasp_ppfi_v2.1.csv")
+PPFI_CODE_COLUMN = "lsoa21cd"
+PPFI_DECILE_COLUMN = "pp_dec_combined"
+DATAZONES_GEOJSON = Path("output/glasgow_datazones.geojson")
+
 OUTPUT_DIR = Path("output")
 SIMD_CSV = OUTPUT_DIR / "glasgow_simd_2020v2.csv"
+PPFI_CSV = OUTPUT_DIR / "glasgow_ppfi_v2.1.csv"
 SIMD_XLSX = OUTPUT_DIR / "glasgow_simd_2020v2.xlsx"
 POVERTY_XLSX = OUTPUT_DIR / "glasgow_child_poverty.xlsx"
 
@@ -51,8 +60,11 @@ POVERTY_XLSX = OUTPUT_DIR / "glasgow_child_poverty.xlsx"
 def main() -> int:
     simd = build_simd()
     poverty = {label: build_poverty_sheet(sheet) for sheet, label in POVERTY_SHEETS}
+    ppfi = build_ppfi()
     write_outputs(simd, poverty)
+    write_ppfi(ppfi)
     print(f"SIMD: kept {len(simd)} Glasgow City data zones -> {SIMD_CSV.name}, {SIMD_XLSX.name}")
+    print(f"PPFI: kept {len(ppfi)} Glasgow City data zones -> {PPFI_CSV.name}")
     for label, frame in poverty.items():
         print(
             f"Child poverty ({label}): kept {len(frame)} Glasgow City wards "
@@ -143,6 +155,38 @@ def build_poverty_sheet(sheet_name: str) -> pd.DataFrame:
     glasgow.attrs["tied_percentage_rows"] = tied
     glasgow.attrs["decile_counts"] = glasgow[POVERTY_DECILE_COLUMN].value_counts().sort_index().to_dict()
     return glasgow
+
+
+def glasgow_data_zone_codes() -> set[str]:
+    payload = json.loads(DATAZONES_GEOJSON.read_text(encoding="utf-8"))
+    return {
+        feature["properties"]["dzcode"]
+        for feature in payload["features"]
+        if feature.get("properties", {}).get("dzcode")
+    }
+
+
+def build_ppfi() -> pd.DataFrame:
+    """Keep the combined PPFI decile for each Glasgow City 2011 data zone."""
+    frame = pd.read_csv(PPFI_PATH, usecols=[PPFI_CODE_COLUMN, PPFI_DECILE_COLUMN])
+    codes = glasgow_data_zone_codes()
+    kept = frame[frame[PPFI_CODE_COLUMN].isin(codes)].copy()
+    kept = kept.rename(columns={PPFI_CODE_COLUMN: "Data_Zone"})
+    kept[PPFI_DECILE_COLUMN] = pd.to_numeric(kept[PPFI_DECILE_COLUMN], errors="coerce")
+    if kept[PPFI_DECILE_COLUMN].isna().any() or not kept[PPFI_DECILE_COLUMN].between(1, 10).all():
+        raise SystemExit(f"{PPFI_PATH.name} has a Glasgow decile outside 1 to 10.")
+    missing = codes - set(kept["Data_Zone"])
+    if missing or kept["Data_Zone"].duplicated().any() or len(kept) != len(codes):
+        raise SystemExit(
+            f"{PPFI_PATH.name} does not have exactly one combined decile for each of "
+            f"{len(codes)} Glasgow data zones. Missing {len(missing)}."
+        )
+    return kept.sort_values("Data_Zone").reset_index(drop=True)
+
+
+def write_ppfi(frame: pd.DataFrame) -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(PPFI_CSV, index=False, encoding="utf-8-sig")
 
 
 def write_outputs(simd: pd.DataFrame, poverty: dict[str, pd.DataFrame]) -> None:

@@ -2,7 +2,8 @@
 Glasgow food services mapping tool.
 
 A Streamlit map of the Glasgow Community Food Network directory, with
-optional ward-level child-poverty and data-zone SIMD choropleths.
+optional ward-level child-poverty, data-zone SIMD, and Priority Places
+for Food choropleths.
 
 Adjust the settings in the CONFIG section to change colours, file paths,
 the category list, or which columns appear in the table.
@@ -40,6 +41,9 @@ DATAZONES_GEOJSON = ROOT / "output" / "glasgow_datazones.geojson"
 # glasgow_child_poverty_bhc_relative_ward.csv for the before-housing-costs table.
 POVERTY_CSV = ROOT / "output" / "glasgow_child_poverty_ahc_relative_ward.csv"
 SIMD_CSV = ROOT / "output" / "glasgow_simd_2020v2.csv"
+# Priority Places for Food Index v2.1, Glasgow City 2011 data zones.
+# pp_dec_combined is the combined decile. Decile 1 is the most deprived.
+PPFI_CSV = ROOT / "output" / "glasgow_ppfi_v2.1.csv"
 
 GCPH_LOGO = ROOT / "assets" / "gcph.png"
 FUEL_LOGO = ROOT / "assets" / "fuel-research.png"
@@ -173,6 +177,8 @@ POVERTY_RANK = "Rank_FYE2025_Scotland"
 POVERTY_DECILE = "Decile_FYE2025_Scotland"
 SIMD_RANK = "SIMD2020v2_Rank"
 SIMD_DECILE = "IMD2020v2_Decile"
+PPFI_DECILE = "pp_dec_combined"
+PPFI_DECILE_MAX = 10
 
 
 # ---------------------------------------------------------------------------
@@ -448,7 +454,7 @@ def _address_line(street, locality, postcode, formatted) -> str:
 
 @st.cache_data(show_spinner="Loading ward and data-zone layers…")
 def load_boundary_layers() -> tuple[dict, dict, float, float, float, float]:
-    """Join poverty and SIMD onto the boundaries and return GeoJSON plus rank ranges."""
+    """Join poverty, SIMD, and PPFI onto the boundaries and return GeoJSON plus rank ranges."""
     wards = gpd.read_file(WARDS_GEOJSON)
     poverty = pd.read_csv(POVERTY_CSV)
     wards = wards.merge(
@@ -475,12 +481,23 @@ def load_boundary_layers() -> tuple[dict, dict, float, float, float, float]:
         right_on="Data_Zone",
         how="left",
     )
+    ppfi = pd.read_csv(PPFI_CSV)
+    zones = zones.merge(
+        ppfi.rename(columns={"Data_Zone": "dzcode"})[["dzcode", PPFI_DECILE]],
+        on="dzcode",
+        how="left",
+    )
     zones["geometry"] = zones.geometry.simplify(SIMPLIFY_TOLERANCE, preserve_topology=True)
     zones["simd_rank_label"] = zones[SIMD_RANK].map(
         lambda value: "" if pd.isna(value) else f"{int(value)} / {SIMD_RANK_MAX:,}"
     )
+    zones["ppfi_decile_label"] = zones[PPFI_DECILE].map(
+        lambda value: "" if pd.isna(value) else str(int(value))
+    )
     zone_geo = json.loads(
-        zones[["dzcode", "dzname", SIMD_RANK, "simd_rank_label", SIMD_DECILE, "geometry"]].to_json()
+        zones[
+            ["dzcode", "dzname", SIMD_RANK, "simd_rank_label", SIMD_DECILE, "ppfi_decile_label", "geometry"]
+        ].to_json()
     )
 
     poverty_max = float(pd.to_numeric(wards[POVERTY_RANK], errors="coerce").max())
@@ -505,6 +522,7 @@ def _init_filters() -> None:
         "show_projects": True,
         "show_poverty": True,
         "show_simd": False,
+        "show_ppfi": False,
         "show_wards": False,
     }
     for key, value in defaults.items():
@@ -548,8 +566,8 @@ def _keep_known_options(key: str, allowed: list[str]) -> None:
 
 
 def _exclusive_area_layers() -> None:
-    """Only one of poverty, SIMD, or ward boundaries can be on. The last box ticked wins."""
-    flags = ("show_poverty", "show_simd", "show_wards")
+    """Only one of poverty, SIMD, PPFI, or ward boundaries can be on. The last box ticked wins."""
+    flags = ("show_poverty", "show_simd", "show_ppfi", "show_wards")
     current = {key: bool(st.session_state.get(key)) for key in flags}
     previous = st.session_state.get("_layer_snapshot", current)
     newly_on = [key for key in flags if current[key] and not previous.get(key, False)]
@@ -782,9 +800,11 @@ def build_map(
     zone_geo: dict,
     poverty_scale: LinearColormap,
     simd_scale: LinearColormap,
+    ppfi_scale: LinearColormap,
     show_projects: bool,
     show_poverty: bool,
     show_simd: bool,
+    show_ppfi: bool,
     show_wards: bool,
     city_bounds: list,
     filters_active: bool,
@@ -832,6 +852,22 @@ def build_map(
         ).add_to(glasgow_map)
         simd_scale.caption = "SIMD 2020v2 rank (1 = most deprived)"
         simd_scale.add_to(glasgow_map)
+
+    if show_ppfi:
+        folium.GeoJson(
+            zone_geo,
+            name="Priority Places for Food decile",
+            style_function=_layer_style(ppfi_scale, "ppfi_decile_label"),
+            tooltip=folium.GeoJsonTooltip(
+                fields=["dzname", "dzcode", "ppfi_decile_label"],
+                aliases=["Data zone", "Code", "Priority Places for Food Index decile"],
+                localize=False,
+                style="white-space: nowrap;",
+                class_name="area-tip",
+            ),
+        ).add_to(glasgow_map)
+        ppfi_scale.caption = "PPFI decile (1 = most deprived)"
+        ppfi_scale.add_to(glasgow_map)
 
     if show_wards:
         folium.GeoJson(
@@ -1116,8 +1152,8 @@ def render_header() -> None:
     with title:
         st.markdown("# Glasgow food services mapping tool")
         st.caption(
-            "Local food services interactive map, with Relative Child Poverty "
-            "and Scottish Index of Multiple Deprivation 2020 layers"
+            "Local food services interactive map, with relative child poverty, "
+            "SIMD 2020, and Priority Places for Food Index layers"
         )
     with gcph:
         if GCPH_LOGO.exists():
@@ -1180,11 +1216,16 @@ def render_sidebar(
         help="SIMD 2020v2. Darker means more deprived (rank 1).",
     )
     st.checkbox(
+        "Priority Places for Food Index decile by data zone",
+        key="show_ppfi",
+        help="PPFI v2.1 combined decile. Decile 1 is the most deprived. Darker means higher priority.",
+    )
+    st.checkbox(
         "Glasgow City ward boundaries",
         key="show_wards",
         help="Ward outlines only. Hover a ward to see its name.",
     )
-    st.caption("Only one area layer can be on at a time. Rank 1 is the darkest colour.")
+    st.caption("Only one area layer can be on at a time. Rank or decile 1 is the darkest colour.")
 
 
 def render_attribution() -> None:
@@ -1207,6 +1248,18 @@ def render_attribution() -> None:
             Source: Department for Work and Pensions, Children in Low Income Families local area statistics,
             via Stat-Xplore, with National Records of Scotland population estimates.
             Rank 1 is the highest percentage among Scottish wards.
+
+            **Priority Places for Food.** Combined decile (`pp_dec_combined`) of the
+            Priority Places for Food Index, version 2.1, for Glasgow City 2011 data zones.
+            Decile 1 is the most deprived 10% of areas in Great Britain.
+            Pontin, F., Oldroyd, R., Baudains, P., Ennis, E., Newing, A., & Morris, M. A. (2024)
+            "Priority Places for Food Index" (Version 2.1).
+            Data asset provided by the
+            [Healthy & Sustainable Places Data Service](https://data.hasp.ac.uk/browser/dataset/5276/0)
+            (ES/Z504336/1); originally produced by the CDRC (ES/L011840/1; ES/L011891/1).
+            DOI: [10.82147/003](https://doi.org/10.82147/003).
+            Licensed under the
+            [UK Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
 
             **Map tiles.** © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors.
             """
@@ -1267,9 +1320,11 @@ def main() -> None:
 
     poverty_scale = LinearColormap(CHOROPLETH_COLOURS, vmin=1, vmax=POVERTY_RANK_MAX)
     simd_scale = LinearColormap(CHOROPLETH_COLOURS, vmin=1, vmax=SIMD_RANK_MAX)
+    ppfi_scale = LinearColormap(CHOROPLETH_COLOURS, vmin=1, vmax=PPFI_DECILE_MAX)
     for scale, ticks in (
         (poverty_scale, [1, 89, 178, 267, POVERTY_RANK_MAX]),
         (simd_scale, [1, 1744, 3488, 5232, SIMD_RANK_MAX]),
+        (ppfi_scale, [1, 4, 7, PPFI_DECILE_MAX]),
     ):
         scale._template = _LEGEND_TEMPLATE
         scale.tick_labels = ticks
@@ -1296,9 +1351,11 @@ def main() -> None:
         zone_geo,
         poverty_scale,
         simd_scale,
+        ppfi_scale,
         st.session_state.show_projects,
         st.session_state.show_poverty,
         st.session_state.show_simd,
+        st.session_state.show_ppfi,
         st.session_state.show_wards,
         city_bounds,
         filters_active,
@@ -1317,6 +1374,7 @@ def main() -> None:
                 "m": st.session_state.show_projects,
                 "p": st.session_state.show_poverty,
                 "s": st.session_state.show_simd,
+                "ppfi": st.session_state.show_ppfi,
                 "b": st.session_state.show_wards,
                 "f": focus_id,
             },

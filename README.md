@@ -1,6 +1,6 @@
 # Glasgow food services mapping tool
 
-Streamlit map of the Glasgow food directory, with ward child-poverty and data-zone SIMD layers.
+Streamlit map of the Glasgow food directory, with ward child-poverty, data-zone SIMD, and Priority Places for Food layers.
 
 From this folder, in PowerShell:
 
@@ -18,6 +18,7 @@ The app reads the files in `output/`:
 - `glasgow_datazones.geojson` — 2011 data zones
 - `glasgow_child_poverty_ahc_relative_ward.csv` — relative child poverty after housing costs (the map layer). The before-housing-costs table is `glasgow_child_poverty_bhc_relative_ward.csv`; change `POVERTY_CSV` at the top of `app.py` to use it instead
 - `glasgow_simd_2020v2.csv` — SIMD 2020v2 rank and decile
+- `glasgow_ppfi_v2.1.csv` — Priority Places for Food Index v2.1 combined decile for Glasgow City data zones. Decile 1 is the most deprived. Source: [HASP dataset 5276](https://data.hasp.ac.uk/browser/dataset/5276/0)
 
 Colours, category choices, and table columns are set at the top of `app.py`.
 
